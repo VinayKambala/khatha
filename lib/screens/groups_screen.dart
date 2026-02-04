@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'group_dashboard_screen.dart';
+import 'profile_setup_screen.dart';
 
 class GroupsScreen extends StatefulWidget {
   const GroupsScreen({super.key});
@@ -16,12 +17,46 @@ class _GroupsScreenState extends State<GroupsScreen> {
   String userName = "";
   List<Map<String, dynamic>> groups = [];
   bool loading = true;
+  String? myName;
+  bool loadingName = true;
 
   @override
   void initState() {
     super.initState();
     loadUserAndGroups();
+    loadMyName();
   }
+
+  Future<void> loadMyName() async {
+    final user = Supabase.instance.client.auth.currentUser;
+    if (user == null) return;
+
+    final row = await Supabase.instance.client
+        .from("profiles")
+        .select("full_name")
+        .eq("user_id", user.id)
+        .maybeSingle();
+
+    setState(() {
+      myName = row?["full_name"];
+      loadingName = false;
+    });
+
+    // ✅ If name not set, force profile setup screen once
+    if (myName == null) {
+      final updated = await Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => const ProfileSetupScreen()),
+      );
+
+      // ✅ After user saves name, reload again
+      if (updated == true) {
+        await loadMyName();
+      }
+    }
+  }
+
+
 
   Future<void> loadUserAndGroups() async {
     setState(() => loading = true);
@@ -70,6 +105,12 @@ class _GroupsScreenState extends State<GroupsScreen> {
   }
 
   Future<void> createGroupDialog() async {
+  debugPrint("✅ CREATE GROUP BUTTON CLICKED");
+    print("✅ CREATE GROUP BUTTON CLICKED");
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text("CreateGroup() called ✅")),
+    );
     final nameCtrl = TextEditingController();
     final budgetCtrl = TextEditingController();
 
@@ -116,6 +157,13 @@ class _GroupsScreenState extends State<GroupsScreen> {
               }
 
               final invite = generateInviteCode();
+              final userId = Supabase.instance.client.auth.currentUser!.id;
+              final user = Supabase.instance.client.auth.currentUser;
+               print("✅ USER: ${user?.id} PHONE: ${user?.phone}");
+               await Supabase.instance.client.auth.refreshSession();
+               final session = Supabase.instance.client.auth.currentSession;
+               debugPrint("✅ session accessToken null? ${session?.accessToken == null}");
+
 
               final data = await Supabase.instance.client
                   .from("groups")
@@ -124,6 +172,7 @@ class _GroupsScreenState extends State<GroupsScreen> {
                     "target_budget": budget, // ✅ planned budget
                     "pool_balance": 0,       // ✅ initially 0 collected
                     "invite_code": invite,
+                    "created_by_user_id": userId,
                   })
                   .select()
                   .single();
@@ -133,8 +182,9 @@ class _GroupsScreenState extends State<GroupsScreen> {
               // Add creator as a member
               await Supabase.instance.client.from("group_members").insert({
                 "group_id": groupId,
-                "member_name": userName,
+                "member_name": myName ?? "User",
                 "role": "OWNER",
+                "user_id": userId,
               });
 
               await addGroupToLocal(groupId);
@@ -175,6 +225,8 @@ class _GroupsScreenState extends State<GroupsScreen> {
           ElevatedButton(
             onPressed: () async {
               final code = inviteCtrl.text.trim().toUpperCase();
+              debugPrint("Invite entered: '$code'");
+
               if (code.isEmpty) return;
 
               final group = await Supabase.instance.client
@@ -182,7 +234,7 @@ class _GroupsScreenState extends State<GroupsScreen> {
                   .select()
                   .eq("invite_code", code)
                   .maybeSingle();
-
+debugPrint("group is: '$group'");
               if (group == null) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text("Invalid invite code")),
@@ -195,10 +247,14 @@ class _GroupsScreenState extends State<GroupsScreen> {
               // Add to local groups list
               await addGroupToLocal(groupId);
 
+              final userId = Supabase.instance.client.auth.currentUser!.id;
+              debugPrint("userId is : ${userId}");
               // Insert member (avoid duplicates check is skipped for MVP)
               await Supabase.instance.client.from("group_members").insert({
                 "group_id": groupId,
-                "member_name": userName,
+                "member_name": myName ?? "User",
+                "role": "MEMBER",
+                "user_id": userId,
               });
 
               if (!mounted) return;
@@ -219,13 +275,24 @@ class _GroupsScreenState extends State<GroupsScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text("Kaatha • Hi $userName 👋"),
+       title: Text(
+         loadingName
+             ? "Kaatha • Hi 👋"
+             : "Kaatha • Hi ${myName ?? "there"} 👋",
+       ),
         actions: [
           IconButton(
             icon: const Icon(Icons.group_add),
             onPressed: joinGroupDialog,
             tooltip: "Join group",
-          )
+          ),
+          IconButton(
+            icon: const Icon(Icons.logout),
+            tooltip: "Logout",
+            onPressed: () async {
+              await Supabase.instance.client.auth.signOut();
+            },
+          ),
         ],
       ),
       floatingActionButton: FloatingActionButton(

@@ -13,332 +13,377 @@ class BalancesScreen extends StatefulWidget {
 class _BalancesScreenState extends State<BalancesScreen> {
   bool loading = true;
 
+  Map<String, dynamic>? group;
   List<Map<String, dynamic>> members = [];
   List<Map<String, dynamic>> expenses = [];
   List<Map<String, dynamic>> splits = [];
-  List<Map<String, dynamic>> contributions = [];
+  List<Map<String, dynamic>> settlements = [];
 
-  // Computed
-  Map<String, int> contributedBy = {}; // memberId -> total contributed
-  Map<String, int> poolConsumedBy = {}; // memberId -> consumed share from POOL expenses
-  Map<String, int> splitNetBy = {}; // memberId -> net from SPLIT expenses only (paid - owed)
-  Map<String, int> finalNetBy = {}; // memberId -> final net including pool + split
+  Map<String, String> memberNames = {}; // memberId -> name
+  Map<String, String> memberRoles = {}; // memberId -> role
+
+  // debtor -> creditor -> amount
+  Map<String, Map<String, int>> owes = {};
 
   @override
   void initState() {
     super.initState();
-    loadHybridBalances();
+    loadBalances();
   }
 
-  Future<void> loadHybridBalances() async {
+  Future<void> loadBalances() async {
     setState(() => loading = true);
-
     final client = Supabase.instance.client;
 
-    // 1) members
-    final m = await client
-        .from("group_members")
-        .select()
-        .eq("group_id", widget.groupId)
-        .order("created_at");
+    try {
+      // 1) group
+      final g =
+          await client.from("groups").select().eq("id", widget.groupId).single();
 
-    // 2) expenses
-    final e = await client
-        .from("expenses")
-        .select()
-        .eq("group_id", widget.groupId)
-        .order("created_at", ascending: false);
-
-    final expenseIds = (e as List).map((x) => x["id"]).toList();
-
-    // 3) expense_splits
-    List<dynamic> s = [];
-    if (expenseIds.isNotEmpty) {
-      s = await client
-          .from("expense_splits")
+      // 2) members
+      final m = await client
+          .from("group_members")
           .select()
-          .inFilter("expense_id", expenseIds);
-    }
+          .eq("group_id", widget.groupId)
+          .order("created_at");
 
-    // 4) contributions
-    final c = await client
-        .from("budget_contributions")
-        .select()
-        .eq("group_id", widget.groupId);
+      final membersList = List<Map<String, dynamic>>.from(m);
 
-    members = List<Map<String, dynamic>>.from(m);
-    expenses = List<Map<String, dynamic>>.from(e);
-    splits = List<Map<String, dynamic>>.from(s);
-    contributions = List<Map<String, dynamic>>.from(c);
-
-    final memberIds = members.map((x) => x["id"] as String).toList();
-
-    // --- init maps ---
-    contributedBy = {for (final id in memberIds) id: 0};
-    poolConsumedBy = {for (final id in memberIds) id: 0};
-    splitNetBy = {for (final id in memberIds) id: 0};
-
-    // --- compute contributions ---
-    for (final row in contributions) {
-      final memberId = row["member_id"];
-      final amount = (row["amount"] ?? 0) as int;
-      if (memberId != null && contributedBy.containsKey(memberId)) {
-        contributedBy[memberId] = (contributedBy[memberId] ?? 0) + amount;
+      final names = <String, String>{};
+      final roles = <String, String>{};
+      for (final row in membersList) {
+        names[row["id"]] = (row["member_name"] ?? "Member").toString();
+        roles[row["id"]] = (row["role"] ?? "MEMBER").toString();
       }
-    }
 
-    // --- separate expenses into POOL and SPLIT types ---
-    final Map<String, String> expenseTypeById = {};
-    final Map<String, String?> paidByByExpenseId = {};
-    final Map<String, int> amountByExpenseId = {};
+      // 3) expenses
+      final e = await client
+          .from("expenses")
+          .select()
+          .eq("group_id", widget.groupId)
+          .order("created_at", ascending: false);
 
-    for (final ex in expenses) {
-      final id = ex["id"] as String;
-      final type = (ex["expense_type"] ?? "SPLIT") as String;
-      expenseTypeById[id] = type;
-      paidByByExpenseId[id] = ex["paid_by_member_id"];
-      amountByExpenseId[id] = (ex["amount"] ?? 0) as int;
-    }
+      final expenseList = List<Map<String, dynamic>>.from(e);
+      final expenseIds = expenseList.map((x) => x["id"]).toList();
 
-    // --- compute pool consumption (POOL expenses) ---
-    for (final sp in splits) {
-      final expenseId = sp["expense_id"];
-      final memberId = sp["member_id"];
-      final share = (sp["share_amount"] ?? 0) as int;
-
-      if (expenseId == null || memberId == null) continue;
-      if (!poolConsumedBy.containsKey(memberId)) continue;
-
-      final type = expenseTypeById[expenseId] ?? "SPLIT";
-
-      if (type == "POOL") {
-        poolConsumedBy[memberId] = (poolConsumedBy[memberId] ?? 0) + share;
+      // 4) expense_splits
+      List<Map<String, dynamic>> splitList = [];
+      if (expenseIds.isNotEmpty) {
+        final s = await client
+            .from("expense_splits")
+            .select()
+            .inFilter("expense_id", expenseIds);
+        splitList = List<Map<String, dynamic>>.from(s);
       }
-    }
 
-    // --- compute splitwise net (SPLIT expenses) ---
-    // SPLIT rule:
-    // payer gets +amount
-    // each split member gets -share_amount
-    for (final ex in expenses) {
-      final expenseId = ex["id"] as String;
-      final type = expenseTypeById[expenseId] ?? "SPLIT";
+      // 5) settlements (your schema)
+      final st = await client
+          .from("settlements")
+          .select()
+          .eq("group_id", widget.groupId)
+          .order("created_at", ascending: false);
 
-      if (type != "SPLIT") continue;
-
-      final paidBy = paidByByExpenseId[expenseId];
-      final amount = amountByExpenseId[expenseId] ?? 0;
-
-      if (paidBy != null && splitNetBy.containsKey(paidBy)) {
-        splitNetBy[paidBy] = (splitNetBy[paidBy] ?? 0) + amount;
-      }
-    }
-
-    for (final sp in splits) {
-      final expenseId = sp["expense_id"];
-      final memberId = sp["member_id"];
-      final share = (sp["share_amount"] ?? 0) as int;
-
-      if (expenseId == null || memberId == null) continue;
-      if (!splitNetBy.containsKey(memberId)) continue;
-
-      final type = expenseTypeById[expenseId] ?? "SPLIT";
-      if (type != "SPLIT") continue;
-
-      splitNetBy[memberId] = (splitNetBy[memberId] ?? 0) - share;
-    }
-
-    // --- final net calculation ---
-    // Pool net = contributed - poolConsumed
-    // Split net = splitNetBy already
-    // Final = pool net + split net
-    finalNetBy = {for (final id in memberIds) id: 0};
-    for (final id in memberIds) {
-      final poolNet = (contributedBy[id] ?? 0) - (poolConsumedBy[id] ?? 0);
-      final splitNet = splitNetBy[id] ?? 0;
-      finalNetBy[id] = poolNet + splitNet;
-    }
-
-    setState(() => loading = false);
-  }
-
-  String memberName(String memberId) {
-    final found = members.where((m) => m["id"] == memberId).toList();
-    if (found.isEmpty) return "Member";
-    return found.first["member_name"] ?? "Member";
-  }
-
-  String memberRoleBadge(String memberId) {
-    final found = members.where((m) => m["id"] == memberId).toList();
-    if (found.isEmpty) return "";
-    final role = found.first["role"] ?? "MEMBER";
-    if (role == "OWNER") return "🥇";
-    if (role == "ADMIN") return "🥈";
-    return "";
-  }
-
-  // Greedy settle-up based on finalNetBy
-  List<Map<String, dynamic>> buildSettleUp() {
-    final creditors = <Map<String, dynamic>>[];
-    final debtors = <Map<String, dynamic>>[];
-
-    finalNetBy.forEach((memberId, net) {
-      if (net > 0) {
-        creditors.add({"id": memberId, "amount": net});
-      } else if (net < 0) {
-        debtors.add({"id": memberId, "amount": -net}); // store positive
-      }
-    });
-
-    creditors.sort((a, b) => (b["amount"] as int).compareTo(a["amount"] as int));
-    debtors.sort((a, b) => (b["amount"] as int).compareTo(a["amount"] as int));
-
-    final settlements = <Map<String, dynamic>>[];
-
-    int i = 0, j = 0;
-    while (i < debtors.length && j < creditors.length) {
-      final debtor = debtors[i];
-      final creditor = creditors[j];
-
-      final payAmount = (debtor["amount"] as int) < (creditor["amount"] as int)
-          ? debtor["amount"] as int
-          : creditor["amount"] as int;
-
-      settlements.add({
-        "from": debtor["id"],
-        "to": creditor["id"],
-        "amount": payAmount,
+      setState(() {
+        group = g;
+        members = membersList;
+        expenses = expenseList;
+        splits = splitList;
+        settlements = List<Map<String, dynamic>>.from(st);
+        memberNames = names;
+        memberRoles = roles;
+        loading = false;
       });
 
-      debtor["amount"] = (debtor["amount"] as int) - payAmount;
-      creditor["amount"] = (creditor["amount"] as int) - payAmount;
-
-      if (debtor["amount"] == 0) i++;
-      if (creditor["amount"] == 0) j++;
+      computeHybridBalances();
+    } catch (e) {
+      setState(() => loading = false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("Load balances failed: $e")),
+      );
     }
-
-    return settlements;
   }
 
-  Widget moneyText(int value) {
-    return Text(
-      value >= 0 ? "+₹$value" : "-₹${-value}",
-      style: TextStyle(
-        fontWeight: FontWeight.bold,
-        color: value >= 0 ? Colors.green : Colors.red,
+  String? getOwnerMemberId() {
+    for (final m in members) {
+      if ((m["role"] ?? "") == "OWNER") return m["id"];
+    }
+    return null;
+  }
+
+  void addOwes(String debtorId, String creditorId, int amount) {
+    if (amount <= 0) return;
+    owes[debtorId] ??= {};
+    owes[debtorId]![creditorId] = (owes[debtorId]![creditorId] ?? 0) + amount;
+  }
+
+  void subtractOwes(String debtorId, String creditorId, int amount) {
+    if (amount <= 0) return;
+
+    owes[debtorId] ??= {};
+    owes[debtorId]![creditorId] =
+        (owes[debtorId]![creditorId] ?? 0) - amount;
+
+    if ((owes[debtorId]![creditorId] ?? 0) <= 0) {
+      owes[debtorId]!.remove(creditorId);
+    }
+
+    if (owes[debtorId]!.isEmpty) {
+      owes.remove(debtorId);
+    }
+  }
+
+  void computeHybridBalances() {
+    owes = {};
+
+    if (members.isEmpty) {
+      setState(() {});
+      return;
+    }
+
+    final ownerId = getOwnerMemberId();
+    final targetBudget = group?["target_budget"] as int?;
+    final expectedShare =
+        (targetBudget == null || members.isEmpty) ? null : (targetBudget ~/ members.length);
+
+    // ✅ PART 1: SPLIT expenses (Splitwise)
+    for (final ex in expenses) {
+      final type = (ex["expense_type"] ?? "SPLIT").toString();
+      if (type != "SPLIT") continue;
+
+      final expenseId = ex["id"];
+      final paidBy = ex["paid_by_member_id"];
+      if (paidBy == null) continue;
+
+      final exSplits = splits.where((s) => s["expense_id"] == expenseId).toList();
+
+      for (final sp in exSplits) {
+        final memberId = sp["member_id"];
+        final share = (sp["share_amount"] ?? 0) as int;
+
+        if (memberId == null || share <= 0) continue;
+        if (memberId == paidBy) continue;
+
+        // member owes payer
+        addOwes(memberId.toString(), paidBy.toString(), share);
+      }
+    }
+
+    // ✅ PART 2: POOL expenses => only excess owed to OWNER
+    if (expectedShare != null && ownerId != null) {
+      final poolUsed = <String, int>{};
+
+      for (final ex in expenses) {
+        final type = (ex["expense_type"] ?? "SPLIT").toString();
+        if (type != "POOL") continue;
+
+        final expenseId = ex["id"];
+        final exSplits = splits.where((s) => s["expense_id"] == expenseId).toList();
+
+        for (final sp in exSplits) {
+          final memberId = sp["member_id"];
+          final share = (sp["share_amount"] ?? 0) as int;
+          if (memberId == null || share <= 0) continue;
+
+          final id = memberId.toString();
+          poolUsed[id] = (poolUsed[id] ?? 0) + share;
+        }
+      }
+
+      for (final entry in poolUsed.entries) {
+        final memberId = entry.key;
+        final used = entry.value;
+        final excess = used - expectedShare;
+
+        if (excess > 0 && memberId != ownerId) {
+          addOwes(memberId, ownerId, excess);
+        }
+      }
+    }
+
+    // ✅ PART 3: subtract settlements (your schema)
+    // settlement means: paid_by_member_id paid received_by_member_id some amount
+    for (final st in settlements) {
+      final paidById = st["paid_by_member_id"]?.toString();
+      final receivedById = st["received_by_member_id"]?.toString();
+      final amount = (st["amount"] ?? 0) as int;
+
+      if (paidById == null || receivedById == null || amount <= 0) continue;
+
+      // this reduces debtor->creditor
+      subtractOwes(paidById, receivedById, amount);
+    }
+
+    setState(() {});
+  }
+
+  List<Map<String, dynamic>> buildOweList() {
+    final list = <Map<String, dynamic>>[];
+
+    owes.forEach((debtorId, toMap) {
+      toMap.forEach((creditorId, amount) {
+        if (amount <= 0) return;
+        list.add({
+          "from_id": debtorId,
+          "to_id": creditorId,
+          "from_name": memberNames[debtorId] ?? "Member",
+          "to_name": memberNames[creditorId] ?? "Member",
+          "amount": amount,
+        });
+      });
+    });
+
+    list.sort((a, b) => (b["amount"] as int).compareTo(a["amount"] as int));
+    return list;
+  }
+
+  Future<void> settleDialog(Map<String, dynamic> row) async {
+    final debtorId = row["from_id"].toString();
+    final creditorId = row["to_id"].toString();
+    final amount = row["amount"] as int;
+
+    final debtorName = row["from_name"].toString();
+    final creditorName = row["to_name"].toString();
+
+    final noteCtrl = TextEditingController();
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text("Settle Up"),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text("$debtorName → $creditorName"),
+            const SizedBox(height: 6),
+            Text("Amount: ₹$amount",
+                style: const TextStyle(fontWeight: FontWeight.bold)),
+            const SizedBox(height: 12),
+            TextField(
+              controller: noteCtrl,
+              decoration: const InputDecoration(
+                labelText: "Note (optional)",
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text("Cancel"),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text("Mark Settled"),
+          ),
+        ],
       ),
     );
+
+    if (ok != true) return;
+
+    try {
+      final client = Supabase.instance.client;
+      final userId = client.auth.currentUser!.id;
+
+      // ✅ insert settlement with YOUR column names
+      await client.from("settlements").insert({
+        "group_id": widget.groupId,
+        "paid_by_member_id": debtorId,
+        "received_by_member_id": creditorId,
+        "amount": amount,
+        "settlement_type": "MANUAL",
+        "note": noteCtrl.text.trim().isEmpty ? null : noteCtrl.text.trim(),
+        "created_by_user_id": userId,
+      });
+
+      await loadBalances();
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Settled ✅")),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("Settle failed: $e")),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final settlements = buildSettleUp();
-
     if (loading) {
       return const Center(child: CircularProgressIndicator());
     }
 
+    final ownerId = getOwnerMemberId();
+    final ownerName = ownerId == null ? "Owner" : (memberNames[ownerId] ?? "Owner");
+
+    final oweList = buildOweList();
+
     return RefreshIndicator(
-      onRefresh: loadHybridBalances,
+      onRefresh: loadBalances,
       child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const Text(
-            "Budget Pool (Contributed vs Consumed)",
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 10),
-
-          ...members.map((m) {
-            final id = m["id"] as String;
-            final name = m["member_name"] ?? "Member";
-
-            final contributed = contributedBy[id] ?? 0;
-            final consumed = poolConsumedBy[id] ?? 0;
-            final poolNet = contributed - consumed;
-
-            return Card(
-              child: ListTile(
-                title: Text("$name ${memberRoleBadge(id)}"),
-                subtitle: Text("Contributed ₹$contributed • Consumed ₹$consumed"),
-                trailing: moneyText(poolNet),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    "Hybrid Balances",
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 6),
+                  Text("Owner: $ownerName"),
+                  const SizedBox(height: 6),
+                  const Text(
+                    "✅ Split: members owe payer\n"
+                    "✅ Pool: only excess over share owed to Owner\n"
+                    "✅ Settlements reduce balances automatically",
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ],
               ),
-            );
-          }),
-
-          const SizedBox(height: 20),
-
-          const Text(
-            "Splitwise Expenses Net",
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            ),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 16),
 
-          ...members.map((m) {
-            final id = m["id"] as String;
-            final name = m["member_name"] ?? "Member";
-            final net = splitNetBy[id] ?? 0;
-
-            return Card(
-              child: ListTile(
-                title: Text("$name ${memberRoleBadge(id)}"),
-                subtitle: const Text("Net from SPLIT expenses only"),
-                trailing: moneyText(net),
+          if (oweList.isEmpty)
+            const Center(
+              child: Padding(
+                padding: EdgeInsets.only(top: 50),
+                child: Text("No balances to settle ✅"),
               ),
-            );
-          }),
-
-          const SizedBox(height: 20),
-
-          const Text(
-            "Final Net (Pool + Split)",
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 10),
-
-          ...members.map((m) {
-            final id = m["id"] as String;
-            final name = m["member_name"] ?? "Member";
-            final net = finalNetBy[id] ?? 0;
-
-            return Card(
-              child: ListTile(
-                title: Text("$name ${memberRoleBadge(id)}"),
-                subtitle: const Text("Positive = receive, Negative = owes"),
-                trailing: moneyText(net),
-              ),
-            );
-          }),
-
-          const SizedBox(height: 20),
-
-          const Text(
-            "Settle Up Suggestions",
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 10),
-
-          if (settlements.isEmpty)
-            const Text("All settled ✅")
+            )
           else
-            ...settlements.map((s) {
-              final fromName = memberName(s["from"]);
-              final toName = memberName(s["to"]);
-              final amt = s["amount"];
+            ...oweList.map((row) {
+              final fromName = row["from_name"];
+              final toName = row["to_name"];
+              final amount = row["amount"];
+
+              final isToOwner = (row["to_id"] == ownerId);
 
               return Card(
+                color: isToOwner ? Colors.orange.shade50 : null,
                 child: ListTile(
-                  leading: const Icon(Icons.currency_rupee),
-                  title: Text("$fromName → $toName"),
-                  subtitle: Text("Pay ₹$amt"),
+                  title: Text("$fromName owes ₹$amount"),
+                  subtitle: Text("→ $toName"),
+                  trailing: ElevatedButton(
+                    onPressed: () => settleDialog(row),
+                    child: const Text("Settle"),
+                  ),
                 ),
               );
             }),
 
-          const SizedBox(height: 40),
+          const SizedBox(height: 30),
         ],
       ),
     );
   }
-
 }

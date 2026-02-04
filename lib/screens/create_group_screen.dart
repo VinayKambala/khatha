@@ -23,6 +23,11 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
   }
 
   Future<void> createGroup() async {
+  debugPrint("✅ CREATE GROUP BUTTON CLICKED");
+  ScaffoldMessenger.of(context).showSnackBar(
+    const SnackBar(content: Text("CreateGroup() called ✅")),
+  );
+
     final name = _nameController.text.trim();
     final budget = int.tryParse(_budgetController.text.trim());
 
@@ -33,22 +38,41 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
       return;
     }
 
+    final user = Supabase.instance.client.auth.currentUser;
+    if (user == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Please login first")),
+      );
+      return;
+    }
+
     setState(() => _loading = true);
 
     try {
       final inviteCode = generateInviteCode();
+      final userId = user.id;
+
+      print("✅ USER: $userId PHONE: ${user.phone}");
 
       final data = await Supabase.instance.client
           .from("groups")
           .insert({
             "name": name,
-            "budget": budget,
+            "target_budget": budget,
             "invite_code": inviteCode,
+            "created_by_user_id": userId,
           })
           .select()
           .single();
 
       final groupId = data["id"] as String;
+
+      await Supabase.instance.client.from("group_members").insert({
+        "group_id": groupId,
+        "member_name": "Vinay", // later take from profile screen
+        "role": "OWNER",
+        "user_id": userId,
+      });
 
       if (!mounted) return;
 
@@ -64,6 +88,7 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
       setState(() => _loading = false);
     }
   }
+
 
   @override
   void dispose() {

@@ -22,6 +22,7 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
       );
       return;
     }
+debugPrint("Invite entered: '$inviteCode'");
 
     setState(() => _loading = true);
 

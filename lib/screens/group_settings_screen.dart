@@ -15,6 +15,7 @@ class GroupSettingsScreen extends StatefulWidget {
 class _GroupSettingsScreenState extends State<GroupSettingsScreen> {
   bool loading = true;
   Map<String, dynamic>? group;
+  String myRole = "MEMBER";
 
   @override
   void initState() {
@@ -22,19 +23,40 @@ class _GroupSettingsScreenState extends State<GroupSettingsScreen> {
     loadGroup();
   }
 
+  bool isOwnerOrAdmin() => myRole == "OWNER" || myRole == "ADMIN";
+
   Future<void> loadGroup() async {
     setState(() => loading = true);
 
-    final g = await Supabase.instance.client
-        .from("groups")
-        .select()
-        .eq("id", widget.groupId)
-        .single();
+    try {
+      final client = Supabase.instance.client;
+      final uid = client.auth.currentUser!.id;
 
-    setState(() {
-      group = g;
-      loading = false;
-    });
+      final g = await client
+          .from("groups")
+          .select()
+          .eq("id", widget.groupId)
+          .single();
+
+      final me = await client
+          .from("group_members")
+          .select("role")
+          .eq("group_id", widget.groupId)
+          .eq("user_id", uid)
+          .maybeSingle();
+
+      setState(() {
+        group = g;
+        myRole = (me?["role"] ?? "MEMBER").toString();
+        loading = false;
+      });
+    } catch (e) {
+      setState(() => loading = false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("Load failed: $e")),
+      );
+    }
   }
 
   Future<void> shareInvite() async {
@@ -56,19 +78,26 @@ Steps:
   }
 
   Future<void> updateBudget() async {
+    if (!isOwnerOrAdmin()) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Only Owner/Admin can edit budget")),
+      );
+      return;
+    }
+
     final budgetCtrl = TextEditingController(
-      text: group?["budget"]?.toString() ?? "",
+      text: group?["target_budget"]?.toString() ?? "",
     );
 
     final ok = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
-        title: const Text("Update Budget"),
+        title: const Text("Update Target Budget"),
         content: TextField(
           controller: budgetCtrl,
           keyboardType: TextInputType.number,
           decoration: const InputDecoration(
-            labelText: "Budget (₹)",
+            labelText: "Target Budget (₹)",
             border: OutlineInputBorder(),
           ),
         ),
@@ -88,6 +117,7 @@ Steps:
     if (ok != true) return;
 
     final newBudget = int.tryParse(budgetCtrl.text.trim());
+    if (newBudget == null || newBudget <= 0) return;
 
     try {
       await Supabase.instance.client
@@ -102,6 +132,7 @@ Steps:
         const SnackBar(content: Text("Budget updated ✅")),
       );
     } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text("Failed: $e")),
       );
@@ -114,7 +145,8 @@ Steps:
       builder: (_) => AlertDialog(
         title: const Text("Leave group?"),
         content: const Text(
-            "This will remove the group from your device only (because Kaatha has no login yet)."),
+          "This will remove the group from your device only.",
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -136,17 +168,24 @@ Steps:
     await prefs.setStringList("my_groups", groupIds);
 
     if (!mounted) return;
-    Navigator.pop(context); // close settings
-    Navigator.pop(context); // go back to groups list
+    Navigator.pop(context);
+    Navigator.pop(context);
   }
 
   Future<void> deleteGroup() async {
+    if (myRole != "OWNER") {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Only Owner can delete the group")),
+      );
+      return;
+    }
+
     final confirm = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
         title: const Text("Delete group permanently?"),
         content: const Text(
-          "This will delete the group, expenses and splits permanently for everyone.",
+          "This will delete the group and expenses permanently for everyone.",
         ),
         actions: [
           TextButton(
@@ -166,20 +205,20 @@ Steps:
     try {
       await Supabase.instance.client.from("groups").delete().eq("id", widget.groupId);
 
-      // Remove locally too
       final prefs = await SharedPreferences.getInstance();
       final groupIds = prefs.getStringList("my_groups") ?? [];
       groupIds.remove(widget.groupId);
       await prefs.setStringList("my_groups", groupIds);
 
       if (!mounted) return;
-      Navigator.pop(context); // close settings
-      Navigator.pop(context); // go back to groups list
+      Navigator.pop(context);
+      Navigator.pop(context);
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text("Group deleted ✅")),
       );
     } catch (e) {
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text("Delete failed: $e")),
       );
@@ -189,9 +228,7 @@ Steps:
   @override
   Widget build(BuildContext context) {
     if (loading) {
-      return const Scaffold(
-        body: Center(child: CircularProgressIndicator()),
-      );
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
     final name = group?["name"] ?? "Group";
@@ -206,7 +243,7 @@ Steps:
           Card(
             child: ListTile(
               title: Text(name, style: const TextStyle(fontWeight: FontWeight.bold)),
-              subtitle: Text("Invite: $inviteCode"),
+              subtitle: Text("Invite: $inviteCode\nRole: $myRole"),
             ),
           ),
           const SizedBox(height: 10),
@@ -214,10 +251,10 @@ Steps:
           Card(
             child: ListTile(
               leading: const Icon(Icons.currency_rupee),
-              title: const Text("Budget"),
+              title: const Text("Target Budget"),
               subtitle: Text(budget == null ? "Not set" : "₹$budget"),
-              trailing: const Icon(Icons.edit),
-              onTap: updateBudget,
+              trailing: Icon(Icons.edit, color: isOwnerOrAdmin() ? null : Colors.grey),
+              onTap: isOwnerOrAdmin() ? updateBudget : null,
             ),
           ),
 
@@ -231,8 +268,10 @@ Steps:
           ),
 
           const SizedBox(height: 20),
-          const Text("Danger Zone",
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          const Text(
+            "Danger Zone",
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          ),
           const SizedBox(height: 10),
 
           Card(
@@ -249,7 +288,7 @@ Steps:
             child: ListTile(
               leading: const Icon(Icons.delete_forever),
               title: const Text("Delete Group Permanently"),
-              subtitle: const Text("Deletes all expenses for everyone"),
+              subtitle: const Text("Only Owner can delete"),
               onTap: deleteGroup,
             ),
           ),
